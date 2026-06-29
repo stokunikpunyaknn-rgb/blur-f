@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>👋 Kamera + Gestur Tangan</title>
+    <!-- Load model TensorFlow.js dan Handpose -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.18.0/dist/tf.min.js">
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/handpose@0.1.0/dist/handpose.min.js">
+    </script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #0b0e14;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            font-family: system-ui, 'Segoe UI', Roboto, sans-serif;
+        }
+
+        .container {
+            background: #1e2430;
+            padding: 20px 20px 30px;
+            border-radius: 48px 48px 32px 32px;
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.6);
+        }
+
+        .video-wrapper {
+            position: relative;
+            width: 640px;
+            max-width: 90vw;
+            border-radius: 28px;
+            overflow: hidden;
+            background: #000;
+            box-shadow: inset 0 0 0 2px #3b4455;
+        }
+
+        #video {
+            width: 100%;
+            height: auto;
+            display: block;
+            transition: filter 0.25s ease;
+            filter: blur(0px);
+            transform: scaleX(-1);
+            /* mirror biar natural */
+        }
+
+        #canvas-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+            pointer-events: none;
+            transform: scaleX(-1);
+        }
+
+        .info-panel {
+            margin-top: 20px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: center;
+            gap: 16px 24px;
+            color: #d0d9e8;
+            font-weight: 500;
+            letter-spacing: 0.3px;
+            background: #141b24;
+            padding: 14px 24px;
+            border-radius: 60px;
+            border: 1px solid #2f3a48;
+        }
+
+        .gesture-badge {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .badge {
+            background: #2f3a48;
+            padding: 6px 18px;
+            border-radius: 40px;
+            font-size: 1.2rem;
+            font-weight: 600;
+            color: #a5b9d4;
+            box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5);
+        }
+
+        .badge span {
+            color: #f0f4ff;
+        }
+
+        .status-led {
+            display: inline-block;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            margin-right: 6px;
+            background: #4caf50;
+            box-shadow: 0 0 8px #4caf5080;
+            transition: 0.2s;
+        }
+
+        .status-led.blur {
+            background: #ffb74d;
+            box-shadow: 0 0 12px #ffb74d;
+        }
+
+        .status-led.off {
+            background: #5f6b7a;
+            box-shadow: none;
+        }
+
+        .caption {
+            color: #8896a8;
+            font-size: 0.9rem;
+        }
+
+        @media (max-width: 600px) {
+            .container {
+                padding: 12px;
+            }
+            .info-panel {
+                flex-direction: column;
+                align-items: stretch;
+                text-align: center;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="video-wrapper">
+            <video id="video" autoplay playsinline></video>
+            <canvas id="canvas-overlay"></canvas>
+        </div>
+        <div class="info-panel">
+            <div class="gesture-badge">
+                <span class="status-led" id="statusLed"></span>
+                <span class="badge">✋ <span id="gestureLabel">deteksi...</span></span>
+            </div>
+            <div class="caption">
+                🖐️ = garis hijau &nbsp;|&nbsp; ✌️ = blur + suara
+            </div>
+        </div>
+    </div>
+    <script>
+        (function() {
+            // ----- elemen -----
+            const video = document.getElementById('video');
+            const canvas = document.getElementById('canvas-overlay');
+            const ctx = canvas.getContext('2d');
+            const statusLed = document.getElementById('statusLed');
+            const gestureLabel = document.getElementById('gestureLabel');
+
+            // ----- state -----
+            let currentGesture = 'none';
+            let blurActive = false;
+            let modelReady = false;
+            let handposeModel = null;
+            let animationFrame = null;
+            let stream = null;
+
+            // ----- Audio untuk suara blur -----
+            const audioUrl = 'https://files.catbox.moe/p6xlc2.mp4';
+            let audioElement = null;
+
+            function initAudio() {
+                if (!audioElement) {
+                    audioElement = new Audio(audioUrl);
+                    audioElement.loop = true; // agar suara terus berulang selama blur
+                    audioElement.volume = 0.6;
+                    // Preload agar siap diputar
+                    audioElement.load();
+                }
+            }
+
+            // Panggil init di awal
+            initAudio();
+
+            // ----- ukuran canvas selalu ikuti video -----
+            function resizeCanvas() {
+                const rect = video.getBoundingClientRect();
+                canvas.width = rect.width;
+                canvas.height = rect.height;
+            }
+            window.addEventListener('resize', resizeCanvas);
+
+            // ----- inisialisasi kamera -----
+            async function startCamera() {
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+                    });
+                    video.srcObject = stream;
+                    await video.play();
+                    resizeCanvas();
+                    loadHandpose();
+                } catch (err) {
+                    alert('Gagal akses kamera: ' + err.message);
+                    gestureLabel.textContent = '❌ kamera error';
+                }
+            }
+
+            // ----- load model handpose -----
+            async function loadHandpose() {
+                try {
+                    gestureLabel.textContent = 'memuat model...';
+                    handposeModel = await handpose.load();
+                    modelReady = true;
+                    gestureLabel.textContent = 'siap 👋';
+                    if (!animationFrame) detectGesture();
+                } catch (err) {
+                    console.error('Load handpose error:', err);
+                    gestureLabel.textContent = '❌ model gagal';
+                }
+            }
+
+            // ----- fungsi deteksi & gambar garis / blur -----
+            async function detectGesture() {
+                if (!modelReady || !video.videoWidth) {
+                    animationFrame = requestAnimationFrame(detectGesture);
+                    return;
+                }
+
+                try {
+                    const predictions = await handposeModel.estimateHands(video, false);
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                    let detected = 'none';
+                    let landmarks = null;
+
+                    if (predictions.length > 0) {
+                        const hand = predictions[0];
+                        landmarks = hand.landmarks;
+
+                        const tipIndices = [4, 8, 12, 16, 20];
+                        const mcpIndices = [3, 5, 9, 13, 17];
+                        const tips = tipIndices.map(idx => landmarks[idx]);
+                        const mcps = mcpIndices.map(idx => landmarks[idx]);
+
+                        const distances = tips.map((tip, i) => {
+                            const mcp = mcps[i];
+                            return Math.hypot(tip[0] - mcp[0], tip[1] - mcp[1], tip[2] - mcp[2]);
+                        });
+
+                        const avgDist = distances.reduce((a, b) => a + b, 0) / distances.length;
+                        const threshold = avgDist * 0.6;
+
+                        const openFlags = distances.map(d => d > threshold);
+                        const openCount = openFlags.filter(Boolean).length;
+
+                        const isPeace = openFlags[1] && openFlags[2] && !openFlags[3] && !openFlags[4];
+                        const isOpen = openCount >= 4;
+
+                        if (isPeace && !isOpen) {
+                            detected = 'peace';
+                        } else if (isOpen) {
+                            detected = 'open';
+                        } else {
+                            detected = 'none';
+                        }
+                    }
+
+                    // Update state dan UI
+                    currentGesture = detected;
+                    updateUI(detected);
+
+                    if (detected === 'open' && landmarks) {
+                        drawHandLines(landmarks);
+                        setBlurAndSound(false);
+                    } else if (detected === 'peace') {
+                        setBlurAndSound(true);
+                        if (landmarks) {
+                            drawHandLines(landmarks, '#88ccff', 1.5);
+                        }
+                    } else {
+                        setBlurAndSound(false);
+                    }
+
+                } catch (err) {
+                    console.warn('deteksi error:', err);
+                }
+
+                animationFrame = requestAnimationFrame(detectGesture);
+            }
+
+            // ----- fungsi gambar garis di canvas -----
+            function drawHandLines(landmarks, color = '#33ff77', lineWidth = 3.5) {
+                if (!landmarks || landmarks.length < 21) return;
+                const connections = [
+                    [0, 1], [1, 2], [2, 3], [3, 4],
+                    [0, 5], [5, 6], [6, 7], [7, 8],
+                    [0, 9], [9, 10], [10, 11], [11, 12],
+                    [0, 13], [13, 14], [14, 15], [15, 16],
+                    [0, 17], [17, 18], [18, 19], [19, 20],
+                    [5, 9], [9, 13], [13, 17]
+                ];
+
+                const scaleX = canvas.width / video.videoWidth;
+                const scaleY = canvas.height / video.videoHeight;
+
+                ctx.beginPath();
+                ctx.strokeStyle = color;
+                ctx.lineWidth = lineWidth;
+                ctx.lineCap = 'round';
+                ctx.lineJoin = 'round';
+                ctx.shadowColor = 'rgba(0,255,100,0.3)';
+                ctx.shadowBlur = 8;
+
+                for (let [i, j] of connections) {
+                    const p1 = landmarks[i];
+                    const p2 = landmarks[j];
+                    if (!p1 || !p2) continue;
+                    const x1 = p1[0] * scaleX;
+                    const y1 = p1[1] * scaleY;
+                    const x2 = p2[0] * scaleX;
+                    const y2 = p2[1] * scaleY;
+                    ctx.moveTo(x1, y1);
+                    ctx.lineTo(x2, y2);
+                }
+                ctx.stroke();
+
+                ctx.shadowBlur = 10;
+                ctx.fillStyle = color;
+                for (let i = 0; i < 21; i++) {
+                    const p = landmarks[i];
+                    if (!p) continue;
+                    const x = p[0] * scaleX;
+                    const y = p[1] * scaleY;
+                    ctx.beginPath();
+                    ctx.arc(x, y, 3.5, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
+                ctx.shadowBlur = 0;
+            }
+
+            // ----- fungsi blur dan suara (gabungan) -----
+            function setBlurAndSound(on) {
+                // Atur blur video
+                if (on) {
+                    video.style.filter = 'blur(14px)';
+                    statusLed.className = 'status-led blur';
+                    // Putar suara jika belum diputar
+                    if (audioElement && audioElement.paused) {
+                        audioElement.play().catch(e => console.warn('Audio play error:', e));
+                    }
+                } else {
+                    video.style.filter = 'blur(0px)';
+                    statusLed.className = 'status-led';
+                    // Hentikan suara jika sedang diputar
+                    if (audioElement && !audioElement.paused) {
+                        audioElement.pause();
+                        audioElement.currentTime = 0; // reset ke awal
+                    }
+                }
+                blurActive = on;
+            }
+
+            // ----- update UI badge & led -----
+            function updateUI(gesture) {
+                let label = '🖐️ terbuka';
+                let ledClass = 'status-led';
+                if (gesture === 'open') {
+                    label = '🖐️ terbuka';
+                    ledClass = 'status-led';
+                } else if (gesture === 'peace') {
+                    label = '✌️ peace';
+                    ledClass = 'status-led blur';
+                } else {
+                    label = '✋ tidak terdeteksi';
+                    ledClass = 'status-led off';
+                }
+                gestureLabel.textContent = label;
+                if (gesture === 'none') {
+                    statusLed.className = 'status-led off';
+                } else if (gesture === 'open') {
+                    statusLed.className = 'status-led';
+                }
+                // Untuk peace, class diatur di setBlurAndSound
+            }
+
+            // ----- inisialisasi -----
+            startCamera();
+
+            // cleanup saat halaman ditutup
+            window.addEventListener('beforeunload', function() {
+                if (animationFrame) cancelAnimationFrame(animationFrame);
+                if (stream) {
+                    stream.getTracks().forEach(track => track.stop());
+                }
+                if (audioElement) {
+                    audioElement.pause();
+                    audioElement = null;
+                }
+            });
+
+            // Juga pause audio jika tab tidak terlihat (opsional)
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden && audioElement && !audioElement.paused) {
+                    audioElement.pause();
+                }
+            });
+        })();
+    </script>
+</body>
+</html>
